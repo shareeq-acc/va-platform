@@ -1,0 +1,191 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  test:
+    name: Run Automated Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Spin up ephemeral test environment & Run Pytest
+        run: |
+          docker compose -f docker-compose.test.yml up --build --abort-on-container-exit
+          docker compose -f docker-compose.test.yml down
+
+  build-and-push:
+    name: Build & Push Docker Image
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.slug.outputs.sha }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set Git SHA Slug
+        id: slug
+        run: echo "sha=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+
+      # Required for the layer cache below. Without buildx the default docker
+      # driver is used, which cannot export a cache, and the build fails with
+      # "Cache export is not supported for the docker driver" — after doing all
+      # the work, which makes it look like a build failure rather than a
+      # configuration one.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          # Links the package to this repository, so it shows up on the repo
+          # page rather than only under the account's Packages tab.
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.slug.outputs.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Staging and production are deployed by deliberately different means, and
+  # the difference is the point rather than an inconsistency.
+  #
+  # **Staging** is its own host, and every green build lands on it immediately
+  # so there is somewhere to look before anything reaches production. Push, over
+  # SSH, no gate.
+  #
+  # **Production** shares a server with four other projects behind one proxy,
+  # and its firewall accepts nothing inbound but HTTP, HTTPS and Tailscale. So
+  # it pulls: a timer on that box watches this registry and updates itself. No
+  # SSH exposed, no deploy key held here, and it catches up on its own after
+  # the machine has been offline. See deploy/.
+  #
+  # Both run the *same image* and the *same compose file*. Staging that differs
+  # in shape from production is staging that tells you nothing.
+
+  # Secrets cannot be read in a job-level `if`, so whether staging exists yet is
+  # decided here and passed along as an output. Without this the staging deploy
+  # fails on every build until a second host exists, and a pipeline that is
+  # always red is a pipeline nobody reads.
+  check-staging:
+    name: Is a staging host configured?
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          STAGING_HOST: ${{ secrets.SSH_HOST_STAGING }}
+        run: |
+          if [ -n "$STAGING_HOST" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "Staging host is configured; the deploy will run."
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "No SSH_HOST_STAGING secret set — skipping the staging deploy."
+          fi
+
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [build-and-push, check-staging]
+    if: needs.check-staging.outputs.configured == 'true'
+    environment: staging
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Copy deployment files to the staging host
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST_STAGING }}
+          username: ${{ secrets.SSH_USERNAME_STAGING }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: "docker-compose.yml,prometheus/,grafana/,scripts/"
+          target: "/opt/va-platform-staging"
+
+      - name: Write the environment and bring the stack up
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST_STAGING }}
+          username: ${{ secrets.SSH_USERNAME_STAGING }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            set -euo pipefail
+            cd /opt/va-platform-staging
+            chmod +x scripts/*.sh
+
+            # The compose file expects a shared proxy network, exactly as in
+            # production. Created on first deploy so a fresh host bootstraps
+            # itself rather than failing on a missing network.
+            docker network inspect edge >/dev/null 2>&1 || docker network create edge
+
+            cat << 'EOF' > .env
+            ENV=staging
+            LOG_LEVEL=INFO
+            DOMAIN=${{ secrets.STAGING_DOMAIN }}
+            IMAGE_TAG=${{ needs.build-and-push.outputs.image_tag }}
+
+            DB_USER=${{ secrets.STAGING_DB_USER }}
+            DB_PASSWORD=${{ secrets.STAGING_DB_PASSWORD }}
+            DB_NAME=${{ secrets.STAGING_DB_NAME }}
+
+            VAPI_API_KEY=${{ secrets.STAGING_VAPI_API_KEY }}
+            VAPI_ASSISTANT_ID=${{ secrets.STAGING_VAPI_ASSISTANT_ID }}
+            VAPI_PHONE_NUMBER_ID=${{ secrets.STAGING_VAPI_PHONE_NUMBER_ID }}
+            GEMINI_API_KEY=${{ secrets.STAGING_GEMINI_API_KEY }}
+
+            GRAFANA_ADMIN_USER=${{ secrets.STAGING_GRAFANA_ADMIN_USER }}
+            GRAFANA_ADMIN_PASSWORD=${{ secrets.STAGING_GRAFANA_ADMIN_PASSWORD }}
+            GRAFANA_PORT=3000
+            GRAFANA_URL=${{ secrets.STAGING_GRAFANA_URL }}
+
+            R2_ACCOUNT_ID=${{ secrets.STAGING_R2_ACCOUNT_ID }}
+            R2_BUCKET=${{ secrets.STAGING_R2_BUCKET }}
+            R2_ACCESS_KEY_ID=${{ secrets.STAGING_R2_ACCESS_KEY_ID }}
+            R2_SECRET_ACCESS_KEY=${{ secrets.STAGING_R2_SECRET_ACCESS_KEY }}
+            EOF
+            chmod 600 .env
+
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+            docker compose pull
+            # No `down` first: that took the stack offline for the length of a
+            # pull. `up -d` replaces only the containers whose image changed.
+            docker compose up -d --remove-orphans
+            docker image prune -f --filter "until=168h" || true
+            docker compose ps
